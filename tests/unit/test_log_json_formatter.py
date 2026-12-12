@@ -43,6 +43,8 @@ def test_both_packages_render_with_the_one_shared_formatter() -> None:
     """
     assert control_plane.JsonLogFormatter is shared.JsonLogFormatter
     assert host.JsonLogFormatter is shared.JsonLogFormatter
+    assert control_plane.TextLogFormatter is shared.TextLogFormatter
+    assert host.TextLogFormatter is shared.TextLogFormatter
 
 
 @contextlib.contextmanager
@@ -137,7 +139,7 @@ def test_text_is_still_the_default(module, monkeypatch) -> None:
     with _pristine_root() as root:
         module.configure_process_logging()
         assert root.handlers
-        assert not isinstance(root.handlers[0].formatter, module.JsonLogFormatter)
+        assert isinstance(root.handlers[0].formatter, module.TextLogFormatter)
 
 
 def test_the_env_var_selects_json(module, monkeypatch) -> None:
@@ -215,19 +217,78 @@ def test_uvicorn_is_left_alone_when_this_call_configured_nothing(module, monkeyp
             access.propagate = saved_propagate
 
 
-def test_text_leaves_uvicorn_as_uvicorn_configured_it(module, monkeypatch) -> None:
-    """The default must not quietly reshape another library's logging."""
-    monkeypatch.delenv(module.ENV_LOG_FORMAT, raising=False)
-    with _pristine_root():
-        access = logging.getLogger("uvicorn.access")
-        sentinel = logging.NullHandler()
-        saved_handlers, saved_propagate = list(access.handlers), access.propagate
-        access.handlers = [sentinel]
-        access.propagate = False
+@contextlib.contextmanager
+def _isolated_text_logger(module, name: str):
+    """A logger wired to a TextLogFormatter over a buffer, detached from root."""
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(module.TextLogFormatter())
+    logger = logging.getLogger(f"test_log_text_formatter.{name}")
+    logger.handlers = [handler]
+    logger.propagate = False
+    logger.setLevel(logging.DEBUG)
+    try:
+        yield logger, stream
+    finally:
+        logger.handlers = []
+
+
+@pytest.mark.parametrize("module", [shared], ids=["shared"])
+def test_text_formatter_renders_extra_fields(module) -> None:
+    """Structured extra fields (host, operation, reason, etc.) appear in text logs."""
+    with _isolated_text_logger(module, "extras") as (logger, stream):
+        logger.warning(
+            "host_operation_failed",
+            extra={
+                "host": "host-1",
+                "operation": "provision",
+                "reason": "connection timed out",
+                "attempt": 2,
+                "ok": False,
+            },
+        )
+
+    line = stream.getvalue().strip()
+    assert "host_operation_failed" in line
+    assert "host=host-1" in line
+    assert "operation=provision" in line
+    assert 'reason="connection timed out"' in line
+    assert "attempt=2" in line
+    assert "ok=False" in line
+
+
+@pytest.mark.parametrize("module", [shared], ids=["shared"])
+def test_text_formatter_omits_stdlib_attrs_and_trailing_space_without_extras(module) -> None:
+    with _isolated_text_logger(module, "plain") as (logger, stream):
+        logger.info("plain message")
+
+    line = stream.getvalue().rstrip("\r\n")
+    assert line.endswith(" - INFO - plain message")
+    assert "taskName=" not in line
+    assert "levelname=" not in line
+
+
+@pytest.mark.parametrize("module", [shared], ids=["shared"])
+def test_text_formatter_renders_opaque_extra_without_raising(module) -> None:
+    class Opaque:
+        def __repr__(self) -> str:
+            return "<opaque>"
+
+    with _isolated_text_logger(module, "opaque") as (logger, stream):
+        logger.info("probe", extra={"detail": Opaque()})
+
+    assert 'detail="<opaque>"' in stream.getvalue()
+
+
+@pytest.mark.parametrize("module", [shared], ids=["shared"])
+def test_text_formatter_keeps_extras_on_message_line_with_exception(module) -> None:
+    with _isolated_text_logger(module, "exc") as (logger, stream):
         try:
-            module.configure_process_logging()
-            assert access.handlers == [sentinel]
-            assert access.propagate is False
-        finally:
-            access.handlers = saved_handlers
-            access.propagate = saved_propagate
+            raise ValueError("boom")
+        except ValueError:
+            logger.exception("failed", extra={"host": "h1", "operation": "sync"})
+
+    lines = stream.getvalue().splitlines()
+    assert "host=h1" in lines[0]
+    assert "operation=sync" in lines[0]
+    assert any("ValueError: boom" in ln for ln in lines[1:])

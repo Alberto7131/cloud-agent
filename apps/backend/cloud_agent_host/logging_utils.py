@@ -14,12 +14,13 @@ Configuration happens exactly once instead, when a process entrypoint calls
 process that configured logging first keeps its own setup: ``basicConfig`` is
 a no-op once the root logger has handlers.
 
-:class:`JsonLogFormatter` comes from :mod:`cloud_agent_shared.logging_utils`,
-and the control plane renders with the same class. The runner image ships
-that package but not the web service, so the shared package is the one place
-both can import it from. Host modules pass structured fields the text format
-discards — ``extra={"event": ..., "job_id": ...}`` — so a host that sets
-``AGENT_LOG_FORMAT=json`` gets them, and one that does not is unchanged.
+:class:`JsonLogFormatter` and :class:`TextLogFormatter` come from
+:mod:`cloud_agent_shared.logging_utils`, and the control plane renders with the
+same classes. The runner image ships that package but not the web service, so the
+shared package is the one place both can import them from. Host modules pass
+structured fields — ``extra={"event": ..., "job_id": ...}`` — which both formats
+preserve: ``AGENT_LOG_FORMAT=json`` emits JSON objects, and the default text
+format appends ``key=value`` pairs.
 
 HTTPX logs each request's method and URL at INFO, the level a host logs at.
 The query of a presigned archive URL is its signature, which sends that
@@ -34,7 +35,11 @@ import os
 
 import httpx
 
-from cloud_agent_shared.logging_utils import JsonLogFormatter, adopt_uvicorn_loggers
+from cloud_agent_shared.logging_utils import (
+    JsonLogFormatter,
+    TextLogFormatter,
+    adopt_uvicorn_loggers,
+)
 
 #: Set the host process log level without touching code or flags.
 ENV_LOG_LEVEL = "AGENT_LOG_LEVEL"
@@ -96,10 +101,10 @@ def configure_process_logging(level: str | None = None, log_format: str | None =
     _log_urls_without_query()
     resolved = (level or os.environ.get(ENV_LOG_LEVEL) or "INFO").upper()
     requested = (log_format or os.environ.get(ENV_LOG_FORMAT) or "text").strip().lower()
+    handler = logging.StreamHandler()
+    handler.setFormatter(JsonLogFormatter() if requested == "json" else TextLogFormatter(_FORMAT))
+    logging.basicConfig(level=resolved, handlers=[handler])
     if requested == "json":
-        handler = logging.StreamHandler()
-        handler.setFormatter(JsonLogFormatter())
-        logging.basicConfig(level=resolved, handlers=[handler])
         if handler in logging.getLogger().handlers:
             # Only when this call is the one that configured logging. An
             # embedding process that got there first keeps its own setup, and
@@ -107,7 +112,6 @@ def configure_process_logging(level: str | None = None, log_format: str | None =
             # is not ours to do.
             adopt_uvicorn_loggers()
         return
-    logging.basicConfig(level=resolved, format=_FORMAT)
     if requested != "text":
         get_logger(__name__).warning(
             "unrecognised %s=%r; logging as text", ENV_LOG_FORMAT, requested

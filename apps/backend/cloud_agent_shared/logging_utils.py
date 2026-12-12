@@ -1,4 +1,4 @@
-"""The JSON log format both deployment units emit.
+"""The JSON and text log formats both deployment units emit.
 
 The control plane and the host each keep their own ``logging_utils`` for what
 differs between them. Their ``configure_process_logging`` functions differ:
@@ -6,7 +6,7 @@ the control plane keeps its handler so that saved admin settings can change
 it later, and the host configures once, from its entrypoint. Each
 ``get_logger`` also defaults to its own module's name. The rest was the same
 code in both places, and it lives here instead: how a record is rendered as
-JSON, and how uvicorn's loggers are handed over to the handler a process
+JSON or text, and how uvicorn's loggers are handed over to the handler a process
 installed. A fix to either is made and tested once. Both images already ship
 this package, so importing it adds no dependency between the two packages.
 """
@@ -27,6 +27,41 @@ _RECORD_ATTRS = frozenset(logging.LogRecord("", logging.NOTSET, "", 0, "", None,
     "message",
     "asctime",
 }
+
+DEFAULT_TEXT_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+
+
+def _format_extra_value(value: Any) -> str:
+    """Format a structured ``extra`` value for single-line text logs."""
+    if isinstance(value, str):
+        if value == "" or any(ch.isspace() or ch in '"=' for ch in value):
+            return json.dumps(value, ensure_ascii=False)
+        return value
+    if value is None or isinstance(value, (bool, int, float)):
+        return str(value)
+    try:
+        return json.dumps(value, default=str, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        return repr(value)
+
+
+class TextLogFormatter(logging.Formatter):
+    """Render a text log record with structured ``extra`` fields appended."""
+
+    def __init__(self, fmt: str = DEFAULT_TEXT_FORMAT, datefmt: str | None = None) -> None:
+        super().__init__(fmt=fmt, datefmt=datefmt)
+
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        """Append caller ``extra`` fields as ``key=value`` pairs to the message line."""
+        base = super().formatMessage(record)
+        extras = [
+            f"{key}={_format_extra_value(value)}"
+            for key, value in record.__dict__.items()
+            if key not in _RECORD_ATTRS
+        ]
+        if extras:
+            return f"{base} {' '.join(extras)}"
+        return base
 
 
 class JsonLogFormatter(logging.Formatter):

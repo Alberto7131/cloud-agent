@@ -11,13 +11,12 @@ it, and :func:`apply_logging_settings` changes that handler when an
 administrator saves new settings.
 
 Call sites throughout this package already pass structured fields —
-``extra={"event": ..., "job_id": ..., "duration_ms": ...}`` — but the text
-format renders ``%(message)s`` and nothing else, so every one of those fields
-was discarded before it reached the log. The admin Settings page's JSON format
-renders them instead. Environment values bootstrap logging and seed settings
-on first startup. Text stays the default because it is what an operator reading
-``docker logs`` by eye already has, and changing that for everyone is not this
-switch's job.
+``extra={"event": ..., "job_id": ..., "duration_ms": ...}`` — which the text
+format appends as ``key=value`` pairs and the admin Settings page's JSON format
+renders as top-level JSON fields. Environment values bootstrap logging and seed
+settings on first startup. Text stays the default because it is what an operator
+reading ``docker logs`` by eye already has, and changing that for everyone is
+not this switch's job.
 """
 
 from __future__ import annotations
@@ -26,7 +25,11 @@ import logging
 import os
 from typing import Any
 
-from cloud_agent_shared.logging_utils import JsonLogFormatter, adopt_uvicorn_loggers
+from cloud_agent_shared.logging_utils import (
+    JsonLogFormatter,
+    TextLogFormatter,
+    adopt_uvicorn_loggers,
+)
 
 #: Set the control plane's log level without touching code or flags.
 ENV_LOG_LEVEL = "AGENT_LOG_LEVEL"
@@ -63,7 +66,7 @@ def configure_process_logging(level: str | None = None, log_format: str | None =
     resolved = (level or os.environ.get(ENV_LOG_LEVEL) or "INFO").upper()
     requested = (log_format or os.environ.get(ENV_LOG_FORMAT) or "text").strip().lower()
     handler = logging.StreamHandler()
-    handler.setFormatter(JsonLogFormatter() if requested == "json" else logging.Formatter(_FORMAT))
+    handler.setFormatter(JsonLogFormatter() if requested == "json" else TextLogFormatter(_FORMAT))
     logging.basicConfig(level=resolved, handlers=[handler])
     if handler in logging.getLogger().handlers:
         _process_handler = handler
@@ -90,7 +93,7 @@ def apply_logging_settings(level: str, log_format: str) -> bool:
     handler = _process_handler
     if handler is None or root.handlers != [handler]:
         return False
-    handler.setFormatter(JsonLogFormatter() if log_format == "json" else logging.Formatter(_FORMAT))
+    handler.setFormatter(JsonLogFormatter() if log_format == "json" else TextLogFormatter(_FORMAT))
     handler.setLevel(level)
     root.setLevel(level)
     if log_format == "json" and not _process_owns_uvicorn:
